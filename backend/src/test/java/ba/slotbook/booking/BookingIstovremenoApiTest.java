@@ -6,17 +6,20 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.DayOfWeek;
+import java.time.Instant;
 import java.time.LocalTime;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
-import java.util.function.Function;
 import java.util.stream.Collectors;
 
 import org.junit.jupiter.api.Test;
@@ -46,6 +49,9 @@ class BookingIstovremenoApiTest {
 	// Više od 10 konekcija koje daje Hikari, pa dio zahtjeva čeka i na konekciju. To je i stvarna situacija.
 	private static final int NITI = 20;
 	private static final String LOZINKA = "sebilj-bascarsija-1891";
+	// Prva runda se zapiše kao JSON za race demo na portfoliju, ali samo uz -Drace.out=putanja.
+	// Bez toga test radi isto kao prije i ništa ne piše na disk.
+	private static final String RACE_OUT = System.getProperty("race.out");
 
 	@LocalServerPort
 	int port;
@@ -95,7 +101,8 @@ class BookingIstovremenoApiTest {
 		double sudariPrije = metrike.counter("slotbook.bookings.conflicts").count();
 		for (String pocetak : List.of("10:00", "10:30", "11:00", "11:30")) {
 			// Nijedan 500: svaki odbijen zahtjev je prepoznat kao zauzet termin
-			assertThat(runda(tokeni, konsultacije, "2035-11-19T" + pocetak + ":00+01:00")).as(pocetak)
+			assertThat(runda(tokeni, konsultacije, "2035-11-19T" + pocetak + ":00+01:00", pocetak.equals("10:00")))
+					.as(pocetak)
 					.containsOnly(Map.entry(201, 1L), Map.entry(409, (long) NITI - 1));
 		}
 		assertThat(jdbc.queryForObject("select count(*) from bookings where resource_id = ?", Long.class,
@@ -125,7 +132,7 @@ class BookingIstovremenoApiTest {
 		}
 
 		for (String pocetak : List.of("17:00", "18:00", "19:00")) {
-			assertThat(runda(tokeni, trening, "2035-11-19T" + pocetak + ":00+01:00")).as(pocetak)
+			assertThat(runda(tokeni, trening, "2035-11-19T" + pocetak + ":00+01:00", false)).as(pocetak)
 					.containsOnly(Map.entry(201, 5L), Map.entry(409, (long) NITI - 5));
 		}
 		// Po terminu pet rezervacija na mjestima 1 do 5, svaka na svom
@@ -134,24 +141,54 @@ class BookingIstovremenoApiTest {
 				.containsExactly("1,2,3,4,5", "1,2,3,4,5", "1,2,3,4,5");
 	}
 
+	// Jedan zahtjev iz runde: kad je krenuo i kad je stigao odgovor, u nanosekundama
+	private record Odgovor(int redni, int status, long krenuo, long stigao) {
+	}
+
 	// Broj odgovora po HTTP statusu kad svi studenti u istom trenutku traže isti termin
-	private Map<Integer, Long> runda(List<String> tokeni, UUID resurs, String pocetak) throws Exception {
+	private Map<Integer, Long> runda(List<String> tokeni, UUID resurs, String pocetak, boolean zapisi) throws Exception {
 		CountDownLatch start = new CountDownLatch(1);
-		List<Future<Integer>> odgovori = new ArrayList<>();
+		List<Future<Odgovor>> odgovori = new ArrayList<>();
+		long startNs;
 		try (ExecutorService niti = Executors.newFixedThreadPool(NITI)) {
-			for (String token : tokeni) {
+			for (int i = 0; i < tokeni.size(); i++) {
+				int redni = i + 1;
+				String token = tokeni.get(i);
 				odgovori.add(niti.submit(() -> {
 					start.await();
-					return rezervisi(token, resurs, pocetak);
+					long krenuo = System.nanoTime();
+					int status = rezervisi(token, resurs, pocetak);
+					return new Odgovor(redni, status, krenuo, System.nanoTime());
 				}));
 			}
+			startNs = System.nanoTime();
 			start.countDown();
 		}
-		List<Integer> statusi = new ArrayList<>();
-		for (Future<Integer> odgovor : odgovori) {
-			statusi.add(odgovor.get());
+		List<Odgovor> svi = new ArrayList<>();
+		for (Future<Odgovor> odgovor : odgovori) {
+			svi.add(odgovor.get());
 		}
-		return statusi.stream().collect(Collectors.groupingBy(Function.identity(), Collectors.counting()));
+		if (zapisi && RACE_OUT != null) {
+			zapisiRundu(svi, startNs);
+		}
+		return svi.stream().collect(Collectors.groupingBy(Odgovor::status, Collectors.counting()));
+	}
+
+	private static void zapisiRundu(List<Odgovor> svi, long startNs) throws Exception {
+		String zahtjevi = svi.stream()
+				.map(o -> String.format(Locale.ROOT, "    {\"n\": %d, \"status\": %d, \"sentMs\": %.1f, \"ms\": %.1f}",
+						o.redni(), o.status(), (o.krenuo() - startNs) / 1e6, (o.stigao() - startNs) / 1e6))
+				.collect(Collectors.joining(",\n"));
+		String json = """
+				{
+				  "test": "BookingIstovremenoApiTest.dvadesetStudenataIstovremenoNaIstiTerminProlaziTacnoJedan",
+				  "ranAt": "%s",
+				  "requests": [
+				%s
+				  ]
+				}
+				""".formatted(Instant.now(), zahtjevi);
+		Files.writeString(Path.of(RACE_OUT), json);
 	}
 
 	private String prijava(String email) throws Exception {
